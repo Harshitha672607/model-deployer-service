@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ name }}
+  namespace: {{ namespace }}
+spec:
+  replicas: {{ replicas | default(1) }}
+  selector:
+    matchLabels:
+      app: {{ name }}
+  template:
+    metadata:
+      labels:
+        app: {{ name }}
+    spec:
+      containers:
+        - name: {{ name }}
+          image: ghcr.io/huggingface/text-generation-inference:latest
+          args:
+            - "--model-id"
+            - "{{ model_id }}"
+          env:
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ hf_secret_name }}
+                  key: {{ hf_secret_key }}
+          resources:
+            requests:
+              cpu: "{{ cpu }}"
+              memory: "{{ memory }}"
+              nvidia.com/gpu: "{{ gpu }}"
+            limits:
+              cpu: "{{ cpu }}"
+              memory: "{{ memory }}"
+              nvidia.com/gpu: "{{ gpu }}"
