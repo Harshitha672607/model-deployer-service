@@ -1,6 +1,8 @@
 fastapi
-uvicorn
+uvicorn[standard]
+pydantic
 jinja2
+PyYAML
 kubernetes
-hvac
-pyyaml
+python-dotenv
+hvac  
