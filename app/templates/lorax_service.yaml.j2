@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ name }}-svc  # Service name based on the deployment name
+  namespace: {{ namespace }}
+spec:
+  selector:
+    app: {{ name }}  # Service selector based on the deployment app label
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 39200  # Same port as the deployment container port
