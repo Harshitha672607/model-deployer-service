@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ name }}
+  namespace: {{ namespace }}
+  labels:
+    app: {{ name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ name }}
+  template:
+    metadata:
+      labels:
+        app: {{ name }}
+    spec:
+      containers:
+      - name: {{ name }}
+        image: ghcr.io/predibase/lorax:0.4.0
+        imagePullPolicy: IfNotPresent
+        args:
+          - "--model-id"
+          - "{{ model_id }}"
+        env:
+        - name: HUGGING_FACE_HUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+        ports:
+        - containerPort: 80
+          name: http
+        resources:
+          requests:
+            cpu: "{{ cpu_request }}"
+            memory: {{ memory_request }}
+            nvidia.com/gpu: "{{ gpu_request }}"
+          limits:
+            cpu: "{{ cpu_limit }}"
+            memory: {{ memory_limit }}
+            nvidia.com/gpu: "{{ gpu_limit }}"
+      restartPolicy: Always
+      serviceAccountName: default
