@@ -1,157 +1,148 @@
 import os
 import yaml
-import base64
-import tempfile
+import logging
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 from kubernetes import client, config
-import hvac  # Vault client
+from kubernetes.client import ApiException
+from app.data.k8s_deployer import DeploymentCreateRequest, DeploymentCreateResponse
+from app.services.vault_client import get_hf_token_b64
 
-# -------------------------------------------------------
-# Template setup
-# -------------------------------------------------------
-TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-env = Environment(
-    loader=FileSystemLoader(str(TEMPLATES_DIR)),
-    autoescape=False,
-)
+class K8sDeployer:
+    def __init__(self) -> None:
+        kubeconfig = os.getenv("KUBECONFIG")
+        if kubeconfig and Path(kubeconfig).exists():
+            logger.info(f"Using kubeconfig from: {kubeconfig}")
+            config.load_kube_config(config_file=kubeconfig)
+        else:
+            try:
+                logger.info("Loading kubeconfig from in-cluster configuration...")
+                config.load_incluster_config()
+            except Exception as e:
+                logger.error(f"Error loading in-cluster config: {e}. Falling back to default kubeconfig.")
+                config.load_kube_config()
 
-_k8s_initialized = False  # ensures K8s client loads only once
+        templates_dir = Path(__file__).resolve().parents[1] / "templates"
+        self.jinja_env = Environment(loader=FileSystemLoader(str(templates_dir)))
+        logger.info(f"Jinja loading templates from: {templates_dir}")
 
+        self.apps_api = client.AppsV1Api()
+        self.core_api = client.CoreV1Api()
 
-# -------------------------------------------------------
-# Template rendering
-# -------------------------------------------------------
-def render_template(template_name: str, context: dict) -> str:
-    template = env.get_template(template_name)
-    return template.render(**context)
+    def create_deployment_and_service(self, req: DeploymentCreateRequest) -> DeploymentCreateResponse:
+        self._ensure_hf_secret(namespace=req.namespace)
+        deployment_uid = self._create_deployment(req)
+        service_name = self._create_service(req)
 
+        return DeploymentCreateResponse(
+            deploymentId=deployment_uid,
+            serviceName=service_name,
+            namespace=req.namespace,
+        )
 
-# -------------------------------------------------------
-# PROD MODE: Load kubeconfig from Vault
-# -------------------------------------------------------
-def load_kubeconfig_from_vault():
-    print("🔐 [PROD MODE] Loading kubeconfig from Vault...")
+    def _ensure_hf_secret(self, namespace: str) -> None:
+        token_b64 = get_hf_token_b64()
 
-    vault_addr = os.getenv("VAULT_ADDRESS")
-    vault_token = os.getenv("VAULT_TOKEN")
-    secret_path = os.getenv("VAULT_KUBECONFIG_PATH")
-    secret_key = os.getenv("VAULT_KUBECONFIG_KEY", "kubeconfig")
+        template = self.jinja_env.get_template("lorax_secret.yaml.j2")
+        rendered = template.render(namespace=namespace, token_b64=token_b64)
+        body = yaml.safe_load(rendered)
 
-    if not all([vault_addr, vault_token, secret_path]):
-        raise RuntimeError("Vault environment variables are missing.")
+        try:
+            self.core_api.create_namespaced_secret(namespace=namespace, body=body)
+        except ApiException as e:
+            if e.status == 409:
+                logger.info(f"Secret already exists in namespace {namespace}. Skipping creation.")
+            else:
+                logger.error(f"Error creating secret in namespace {namespace}: {e}")
+                raise
 
-    client_vault = hvac.Client(url=vault_addr, token=vault_token)
+    def _create_deployment(self, req: DeploymentCreateRequest) -> str:
+        template = self.jinja_env.get_template("deployment.yaml.j2")
+        logger.info("Rendering deployment template with parameters...")
+        rendered = template.render(
+            name=req.name,
+            namespace=req.namespace,
+            model_id=req.model_id,
+            image=req.image,
+            container_port=req.container_port,
+            cpu_request=req.cpu_request,
+            memory_request=req.memory_request,
+            gpu_request=req.gpu_request,
+            cpu_limit=req.cpu_limit,
+            memory_limit=req.memory_limit,
+            gpu_limit=req.gpu_limit,
+        )
+        body = yaml.safe_load(rendered)
 
-    if not client_vault.is_authenticated():
-        raise RuntimeError("Vault authentication failed!")
+        try:
+            deployment = self.apps_api.create_namespaced_deployment(namespace=req.namespace, body=body)
+            return deployment.metadata.uid
+        except ApiException as e:
+            logger.error(f"Error creating deployment in namespace {req.namespace}: {e}")
+            raise
 
-    secret = client_vault.secrets.kv.v2.read_secret_version(path=secret_path)
-    kubeconfig_value = secret["data"]["data"][secret_key]
+    # def _create_service(self, req: DeploymentCreateRequest) -> str:
+    #     service_name = f"{req.name}-svc"
+    #     body = {
+    #         "apiVersion": "v1",
+    #         "kind": "Service",
+    #         "metadata": {
+    #             "name": service_name,
+    #             "namespace": req.namespace,
+    #         },
+    #         "spec": {
+    #             "selector": {"app": req.name},
+    #             "ports": [
+    #                 {
+    #                     "name": "http",
+    #                     "protocol": "TCP",
+    #                     "port": 80,
+    #                     "targetPort": req.container_port,
+    #                 }
+    #             ],
+    #         },
+    #     }
 
-    # Decode base64 if needed
-    try:
-        kubeconfig_str = base64.b64decode(kubeconfig_value).decode("utf-8")
-    except Exception:
-        kubeconfig_str = kubeconfig_value  # raw YAML
+    #     try:
+    #         svc = self.core_api.create_namespaced_service(namespace=req.namespace, body=body)
+    #     except ApiException as e:
+    #         if e.status == 409:
+    #             logger.info(f"Service already exists in namespace {req.namespace}. Skipping creation.")
+    #             svc = self.core_api.read_namespaced_service(name=service_name, namespace=req.namespace)
+    #         else:
+    #             logger.error(f"Error creating service in namespace {req.namespace}: {e}")
+    #             raise
 
-    # Write kubeconfig to a temp file
-    tmp = tempfile.NamedTemporaryFile(delete=False)
-    tmp.write(kubeconfig_str.encode())
-    tmp.flush()
+    #     return svc.metadata.name
+    def _create_service(self, req: DeploymentCreateRequest) -> str:
+        # Render the service template dynamically
+        template = self.jinja_env.get_template("lorax_service.yaml.j2")
+        logger.info("Rendering service template with parameters...")
+        
+        # Render the template with the required values (namespace, name, etc.)
+        rendered = template.render(
+            name=req.name,               # Deployment name (e.g., lorax)
+            namespace=req.namespace      # Namespace (e.g., loraxx)
+        )
+        
+        # Parse the rendered YAML string into a Python dict
+        body = yaml.safe_load(rendered)
+        
+        try:
+            # Create the service in Kubernetes
+            svc = self.core_api.create_namespaced_service(namespace=req.namespace, body=body)
+            logger.info(f"Service '{svc.metadata.name}' created successfully in namespace {req.namespace}")
+        except ApiException as e:
+            if e.status == 409:
+                # If service already exists, read the existing service
+                logger.info(f"Service '{req.name}-svc' already exists in namespace {req.namespace}. Skipping creation.")
+                svc = self.core_api.read_namespaced_service(name=f"{req.name}-svc", namespace=req.namespace)
+            else:
+                # If any other error occurs, log it
+                logger.error(f"Error creating service in namespace {req.namespace}: {e}")
+                raise
 
-    print("🔐 [PROD MODE] Kubeconfig successfully loaded from Vault.")
-    config.load_kube_config(config_file=tmp.name)
-
-
-# -------------------------------------------------------
-# DEV MODE: Load local kubeconfig + use kubectl proxy
-# -------------------------------------------------------
-def load_kubeconfig_dev():
-    print("🧪 [DEV MODE] Loading local kubeconfig + kubectl proxy")
-
-    kubeconfig_path = str(Path.home() / ".kube" / "config")
-
-    if not Path(kubeconfig_path).exists():
-        raise RuntimeError(f"Local kubeconfig not found at {kubeconfig_path}")
-
-    config.load_kube_config(config_file=kubeconfig_path)
-
-    # Force the API endpoint to use kubectl proxy
-    proxy_url = "http://127.0.0.1:8001"
-    print(f"🧪 [DEV MODE] Forcing Kubernetes client to use proxy at {proxy_url}")
-
-    cfg = client.Configuration()
-    cfg.host = proxy_url
-    cfg.verify_ssl = False
-
-    client.Configuration.set_default(cfg)
-
-    print("🧪 [DEV MODE] Kubernetes client configured via kubectl proxy.")
-
-
-# -------------------------------------------------------
-# INIT K8S CLIENT (AUTO SWITCH DEV/PROD)
-# -------------------------------------------------------
-def init_k8s_client():
-    global _k8s_initialized
-    if _k8s_initialized:
-        return
-
-    mode = os.getenv("DEPLOYER_MODE", "dev").lower()
-    print(f"🚀 Initializing Kubernetes client in mode: {mode}")
-
-    if mode == "prod":
-        load_kubeconfig_from_vault()
-    else:
-        load_kubeconfig_dev()
-
-    _k8s_initialized = True
-    print("🚀 Kubernetes client initialized.")
-
-
-# -------------------------------------------------------
-# CREATE DEPLOYMENT
-# -------------------------------------------------------
-def create_k8s_deployment(yaml_str: str, namespace: str):
-    k8s_apps = client.AppsV1Api()
-    deployment = yaml.safe_load(yaml_str)
-    return k8s_apps.create_namespaced_deployment(namespace=namespace, body=deployment)
-
-
-# -------------------------------------------------------
-# CREATE SERVICE
-# -------------------------------------------------------
-def create_k8s_service(yaml_str: str, namespace: str):
-    k8s_core = client.CoreV1Api()
-    service = yaml.safe_load(yaml_str)
-    return k8s_core.create_namespaced_service(namespace=namespace, body=service)
-
-
-# -------------------------------------------------------
-# MAIN ENTRY: CALLED FROM FASTAPI
-# -------------------------------------------------------
-def create_model_deployment(payload: dict) -> dict:
-    # Initialize Kubernetes client
-    init_k8s_client()
-
-    # Render Deployment + Service YAML
-    deployment_yaml = render_template("deployment.j2", payload)
-    service_yaml = render_template("service.j2", payload)
-
-    print("📦 Rendering Deployment & Service YAML complete.")
-
-    # Apply Deployment
-    dep_resp = create_k8s_deployment(deployment_yaml, payload["namespace"])
-    svc_resp = create_k8s_service(service_yaml, payload["namespace"])
-
-    print("📦 Deployment and Service created successfully.")
-
-    return {
-        "deploymentId": dep_resp.metadata.uid,
-        "deploymentName": dep_resp.metadata.name,
-        "serviceName": svc_resp.metadata.name,
-        "namespace": payload["namespace"],
-        "status": "READY",
-    }
+        return svc.metadata.name  # Return the service name
